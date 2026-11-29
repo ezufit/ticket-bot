@@ -20,7 +20,11 @@ from selenium.webdriver.common.by import By
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_СЮДА_СВОЙ_ТОКЕН")
 TARGET_URL = "https://topbilet.kz/ru/event/platina-v-almaty-2"
 DISCOUNT_PERCENT = 40
+EARLY_ENTRY_MARKUP = 3000  # «Ранний вход» = итоговая цена Танцпола + 3000 ₸
 ALMATY_TZ = ZoneInfo("Asia/Almaty")
+SCRAPE_BUDGET = 60   # сколько секунд максимум даём браузеру на сайт
+SCRAPE_TIMEOUT = 90  # жёсткий предел на одну попытку (с запасом на запуск Chrome)
+RECLICK_EVERY = 5    # через сколько секунд снова жать «Купить билет», если цен нет
 
 price_data = {"tickets": [], "updated_at": "Еще не обновлялось"}
 logging.basicConfig(level=logging.INFO)
@@ -36,6 +40,15 @@ main_keyboard = ReplyKeyboardMarkup(
     resize_keyboard=True,
     input_field_placeholder="Выберите действие ниже"
 )
+
+
+def cleanup_chrome():
+    for proc_name in ("chrome", "google-chrome", "chromedriver"):
+        try:
+            subprocess.run(["pkill", "-9", "-x", proc_name], stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+    gc.collect()
 
 
 def scrape_sync() -> str:
@@ -57,48 +70,82 @@ def scrape_sync() -> str:
     })
 
     service = Service("/usr/local/bin/chromedriver") if os.path.exists("/usr/local/bin/chromedriver") else Service()
-    driver = webdriver.Chrome(service=service, options=options)
-    driver.set_page_load_timeout(45)
-
+    driver = None
+    started = time.monotonic()
+    # Общий лимит на весь парсинг: должен быть меньше SCRAPE_TIMEOUT,
+    # иначе внешний таймаут сработает раньше и Chrome продолжит работать в фоне.
+    deadline = started + SCRAPE_BUDGET
     try:
+        driver = webdriver.Chrome(service=service, options=options)
+        driver.set_page_load_timeout(40)
         driver.get(TARGET_URL)
-        driver.implicitly_wait(5)
-        for btn in driver.find_elements(By.XPATH, "//*[contains(text(), 'Купить билет')]"):
-            if btn.is_displayed():
-                driver.execute_script("arguments[0].click();", btn)
-                break
+        # Без неявного ожидания: иначе каждый поиск элементов в цикле ниже
+        # тормозит на несколько секунд и парсинг не укладывается в таймаут.
+        driver.implicitly_wait(0)
+        logging.info(f"Страница открыта за {time.monotonic() - started:.1f} сек")
 
+        main_window = driver.current_window_handle
+
+        def click_buy_button() -> bool:
+            driver.switch_to.window(main_window)
+            driver.switch_to.default_content()
+            for btn in driver.find_elements(By.XPATH, "//*[contains(text(), 'Купить билет')]"):
+                if btn.is_displayed():
+                    driver.execute_script("arguments[0].click();", btn)
+                    return True
+            return False
+
+        # Страница грузится в режиме "eager", поэтому первый клик иногда
+        # срабатывает раньше, чем скрипты сайта повесили обработчик на кнопку,
+        # и виджет с ценами не открывается. Поэтому жмём повторно каждые
+        # RECLICK_EVERY секунд, пока цены не появятся.
+        last_click = 0.0
+        clicks = 0
         full_text = ""
-        for attempt in range(40):
+        while time.monotonic() < deadline:
+            try:
+                if time.monotonic() - last_click >= RECLICK_EVERY:
+                    if click_buy_button():
+                        clicks += 1
+                        last_click = time.monotonic()
+            except Exception as e:
+                logging.warning(f"Не удалось нажать кнопку: {e}")
             time.sleep(1)
             texts = []
             for handle in driver.window_handles:
-                driver.switch_to.window(handle)
+                # Сайт может открыть и сразу закрыть вкладку: не падаем, а пропускаем её.
                 try:
+                    driver.switch_to.window(handle)
                     texts.append(driver.find_element(By.TAG_NAME, "body").text)
+                    frames = driver.find_elements(By.TAG_NAME, "iframe")
                 except Exception:
-                    pass
-                for frame in driver.find_elements(By.TAG_NAME, "iframe"):
+                    continue
+                for frame in frames:
                     try:
                         driver.switch_to.frame(frame)
                         texts.append(driver.find_element(By.TAG_NAME, "body").text)
                     except Exception:
                         pass
                     finally:
-                        driver.switch_to.default_content()
+                        try:
+                            driver.switch_to.default_content()
+                        except Exception:
+                            pass
 
             full_text = "\n".join(texts)
             if "танцпол" in full_text.lower() and "₸" in full_text:
-                logging.info(f"Страница загрузилась за {attempt + 1} сек!")
+                logging.info(f"Цены получены за {time.monotonic() - started:.1f} сек (кликов: {clicks})")
                 break
+        else:
+            logging.warning(f"Виджет с ценами не появился за {SCRAPE_BUDGET} сек (кликов: {clicks})")
         return full_text
     finally:
-        try:
-            driver.quit()
-        except Exception:
-            pass
-        subprocess.run(["pkill", "-9", "-f", "chrome"], stderr=subprocess.DEVNULL)
-        gc.collect()
+        if driver:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        cleanup_chrome()
 
 
 def parse_lines(full_text: str) -> tuple[list[dict], bool]:
@@ -121,31 +168,39 @@ def parse_lines(full_text: str) -> tuple[list[dict], bool]:
             result.append({"name": name, "price": round(found_price * (1 - DISCOUNT_PERCENT / 100))})
         else:
             result.append({"name": name, "price": None})
+
+    # Если отдельной категории «Ранний вход» на сайте нет, считаем её
+    # как цену Танцпола (уже со скидкой) + EARLY_ENTRY_MARKUP.
+    prices = {item["name"]: item for item in result}
+    if prices["Ранний Вход"]["price"] is None and prices["Танцпол"]["price"] is not None:
+        prices["Ранний Вход"]["price"] = prices["Танцпол"]["price"] + EARLY_ENTRY_MARKUP
     return result, found_any
 
 
-async def fetch_topbilet_prices(retry: bool = True):
+async def fetch_topbilet_prices(retry: bool = True) -> bool:
     if parse_lock.locked():
-        return
+        return False
     async with parse_lock:
         logging.info("Запускаю парсинг Topbilet...")
         loop = asyncio.get_running_loop()
-        for attempt in range(2 if retry else 1):
+        for attempt in range(3 if retry else 1):
             try:
-                text = await loop.run_in_executor(None, scrape_sync)
+                text = await asyncio.wait_for(loop.run_in_executor(None, scrape_sync), timeout=SCRAPE_TIMEOUT)
                 result, found_any = parse_lines(text)
                 if found_any or not price_data["tickets"]:
                     price_data["tickets"] = result
                     price_data["updated_at"] = datetime.now(ALMATY_TZ).strftime("%d.%m.%Y %H:%M")
-                    logging.info(f"Цены обновлены: {result}")
+                    logging.info(f"Цены обновлены в {price_data['updated_at']}: {result}")
                 if found_any:
-                    return
-                if attempt == 0 and retry:
-                    await asyncio.sleep(15)
+                    return True
+                if attempt < 2 and retry:
+                    await asyncio.sleep(10)
             except Exception as e:
-                logging.error(f"Ошибка парсинга: {e}")
-                if attempt == 0 and retry:
-                    await asyncio.sleep(15)
+                logging.error(f"Ошибка парсинга (попытка {attempt + 1}): {e}")
+                cleanup_chrome()
+                if attempt < 2 and retry:
+                    await asyncio.sleep(10)
+        return False
 
 
 async def send_prices(message: types.Message):
@@ -175,17 +230,19 @@ async def cmd_price(message: types.Message):
 @dp.message(F.text == "🔄 Обновить цены")
 async def cmd_force_update(message: types.Message):
     if parse_lock.locked():
-        await message.answer("⏳ Цены уже обновляются, подождите...", reply_markup=main_keyboard)
+        await message.answer("⏳ Цены уже обновляются, подождите 10 секунд...", reply_markup=main_keyboard)
         return
-    await message.answer("🔄 Обновляю актуальные цены...", reply_markup=main_keyboard)
-    await fetch_topbilet_prices(retry=False)
+    await message.answer("🔄 Запрашиваю свежие цены с сайта...", reply_markup=main_keyboard)
+    ok = await fetch_topbilet_prices(retry=False)
+    if not ok:
+        await message.answer("⚠️ Сайт не успел отдать виджет билетов, показываю последние сохраненные данные:", reply_markup=main_keyboard)
     await send_prices(message)
 
 
 async def main():
     asyncio.create_task(fetch_topbilet_prices())
     scheduler = AsyncIOScheduler(timezone=ALMATY_TZ)
-    scheduler.add_job(fetch_topbilet_prices, "cron", minute=0)
+    scheduler.add_job(fetch_topbilet_prices, "cron", minute=0, misfire_grace_time=300)
     scheduler.start()
 
     while True:
@@ -193,7 +250,7 @@ async def main():
             await dp.start_polling(bot)
             break
         except TelegramRetryAfter as e:
-            logging.warning(f"Флуд-контроль Telegram при старте, жду {e.retry_after + 2} сек...")
+            logging.warning(f"Флуд-контроль Telegram, жду {e.retry_after + 2} сек...")
             await asyncio.sleep(e.retry_after + 2)
         except Exception as e:
             logging.error(f"Ошибка polling: {e}, перезапуск через 5 сек...")
