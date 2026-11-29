@@ -43,7 +43,7 @@ main_keyboard = ReplyKeyboardMarkup(
 
 
 def cleanup_chrome():
-    for proc_name in ("chrome", "google-chrome", "chromedriver"):
+    for proc_name in ("chrome", "google-chrome", "chromium", "chromedriver"):
         try:
             subprocess.run(["pkill", "-9", "-x", proc_name], stderr=subprocess.DEVNULL)
         except Exception:
@@ -51,10 +51,20 @@ def cleanup_chrome():
     gc.collect()
 
 
+def first_existing(*paths):
+    for path in paths:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
 def scrape_sync() -> str:
     options = Options()
-    if os.path.exists("/usr/bin/google-chrome"):
-        options.binary_location = "/usr/bin/google-chrome"
+    # Браузер: из переменной CHROME_BIN, Google Chrome или Chromium (Debian).
+    # Если ничего не нашлось (например, на Mac), Selenium найдёт браузер сам.
+    chrome_bin = first_existing(os.getenv("CHROME_BIN"), "/usr/bin/google-chrome", "/usr/bin/chromium")
+    if chrome_bin:
+        options.binary_location = chrome_bin
     for arg in (
         "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
         "--disable-gpu", "--disable-extensions", "--disable-background-networking",
@@ -69,7 +79,8 @@ def scrape_sync() -> str:
         "profile.managed_default_content_settings.stylesheets": 2,
     })
 
-    service = Service("/usr/local/bin/chromedriver") if os.path.exists("/usr/local/bin/chromedriver") else Service()
+    driver_path = first_existing(os.getenv("CHROMEDRIVER_PATH"), "/usr/local/bin/chromedriver", "/usr/bin/chromedriver")
+    service = Service(driver_path) if driver_path else Service()
     driver = None
     started = time.monotonic()
     # Общий лимит на весь парсинг: должен быть меньше SCRAPE_TIMEOUT,

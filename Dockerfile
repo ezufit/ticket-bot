@@ -1,15 +1,15 @@
 FROM python:3.11-slim
 
-RUN apt-get update && apt-get install -y \
-    wget \
-    gnupg \
-    unzip \
-    procps \
-    && wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
-    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
-    && apt-get update \
-    && apt-get install -y google-chrome-stable \
+# Chromium и chromedriver ставим из репозитория Debian одним набором:
+# их версии всегда совпадают, и ничего не нужно скачивать отдельно
+# (именно на скачивании chromedriver ломалась стандартная сборка BotHost).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium chromium-driver procps fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
+
+ENV CHROME_BIN=/usr/bin/chromium \
+    CHROMEDRIVER_PATH=/usr/bin/chromedriver \
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 COPY requirements.txt .
