@@ -21,6 +21,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_СЮДА_СВОЙ_ТОКЕН")
 TARGET_URL = "https://topbilet.kz/ru/event/platina-v-almaty-2"
 DISCOUNT_PERCENT = 40
 EARLY_ENTRY_MARKUP = 3000  # «Ранний вход» = итоговая цена Танцпола + 3000 ₸
+VIP_FALLBACK_PRICE = 30000  # VIP, если на сайте его нет
 ALMATY_TZ = ZoneInfo("Asia/Almaty")
 SCRAPE_BUDGET = 60   # сколько секунд максимум даём браузеру на сайт
 SCRAPE_TIMEOUT = 90  # жёсткий предел на одну попытку (с запасом на запуск Chrome)
@@ -185,6 +186,9 @@ def parse_lines(full_text: str) -> tuple[list[dict], bool]:
     prices = {item["name"]: item for item in result}
     if prices["Ранний Вход"]["price"] is None and prices["Танцпол"]["price"] is not None:
         prices["Ранний Вход"]["price"] = prices["Танцпол"]["price"] + EARLY_ENTRY_MARKUP
+    # Если VIP на сайте пропал (продажи остановлены), показываем фиксированную цену.
+    if prices["VIP"]["price"] is None:
+        prices["VIP"]["price"] = VIP_FALLBACK_PRICE
     return result, found_any
 
 
